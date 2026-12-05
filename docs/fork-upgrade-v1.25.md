@@ -22,6 +22,7 @@ instance at `chatbotx.fenny-studio.com`. It is not part of upstream.
 | Workspace-token Bearer parsing and token-free `GET /v1/workspace` (`4535d6b00`) | Dropped: upstream covers it | Upstream rewrote workspace-token auth around hashed `WorkspaceApiToken` rows. |
 | Encryption AAD enforcement (`ba3c2bf6f`, `b0b682318`) | Dropped: upstream is compatible | Upstream binds credentials to `user:<id>:<type>:false` / `platform:<type>:false`, the same strings the fork used, and passes the AAD explicitly. |
 | Legacy story-reply automation, Facebook and Instagram (`859387234`) | Dropped, Instagram rows moved | Upstream has `IgStoryAutomation` (Instagram only). `migrate-fork-story-automations.mjs` copies Instagram rows. Facebook story automations have no upstream equivalent and stop working. |
+| Comment-automation public reply variants (`publicReply.values` as a string array, one sent per comment) | Converted by `normalize-fork-comment-replies.mjs` | Upstream reads `values` as `[{ value }]` and posts every entry. Left as is, `GET /v1/fb-comments` and `/v1/ig-comments` return 500 and the worker's `resolveReplyTexts` throws. The variants become one spintax value, so one reply per comment is kept. |
 | Keywords with several random texts (`4535d6b00`) | Dropped | Upstream keywords send one `text`. The fork's `AutomatedResponse.texts` column is left in place, unused; each keyword keeps sending its first text. |
 | Isolated dev environment docs/scripts (`f37d0fd33`) | Dropped | Local tooling, not runtime. Still in git history. |
 | Instagram name fallback to `@username` (uncommitted) | Carried forward | Not in upstream. Commit `fix(instagram): fall back to the username ...`. |
@@ -30,7 +31,7 @@ instance at `chatbotx.fenny-studio.com`. It is not part of upstream.
 
 ## Fork-only scripts
 
-All three are dry-run by default and refuse to touch a database that does not need them.
+All four are dry-run by default and refuse to touch a database that does not need them.
 
 - `packages/database/scripts/fork-upgrade-preflight.sql`: read-only counts of
   every fork-only table the upgrade affects. Run before deciding.
@@ -42,6 +43,18 @@ All three are dry-run by default and refuse to touch a database that does not ne
   `FBCommentAutomationDispatch`.
 - `packages/database/scripts/migrate-fork-story-automations.mjs`: run **after**
   `run-migrations.mjs`.
+- `packages/database/scripts/normalize-fork-comment-replies.mjs`: run **after**
+  `run-migrations.mjs`. Rewrites each string-array `publicReply.values` as one
+  `{a|b|c}` spintax value in upstream's single-text shape, so the bot still
+  posts one reply per comment, chosen among the same variants. A single
+  variant stays plain text. Spintax has no escape sequence, so a variant
+  holding `{`, `}`, `|` or a newline (or a block over 500 characters or 20
+  variants) cannot be converted faithfully: the script reports those rows and
+  `--apply` writes nothing until they are decided (`--allow-first-fallback`
+  keeps their first variant; `--mode first` keeps only the first variant of
+  every row). Differences from the fork that remain: the variant is chosen
+  uniformly at random per send (the fork hashed the comment id), variant edges
+  are trimmed, and at most 10 variants are kept (the fork's own cap).
 
 Rehearsed on a throwaway `timescale/timescaledb-ha:pg18-all` database built from
 the production release's own migrations, seeded with fork rows: 199 migrations
@@ -49,6 +62,24 @@ applied (197 run, 2 recorded by the reconcile script), Threads connection,
 comment automations of every type, keyword texts and a legacy workspace token
 all survived, and the resulting `public` schema matches a fresh v1.25.0
 database except for the fork's leftover columns/tables listed above.
+
+## Lessons from the first attempt (2026-12-06, rolled back)
+
+- The first deploy migrated cleanly but `GET /v1/fb-comments` and
+  `/v1/ig-comments` returned 500: 187 of 310 automations still had the fork's
+  string-array `publicReply.values`. The rehearsal had only migrated the data;
+  it never called the API or the worker on it. A rehearsal now has to start
+  the new builder against a production copy and walk every list and get
+  endpoint across all pages.
+- `pnpm build` restored the builder from the turbo cache of an earlier build
+  made without the production `.env`. Always build a release with
+  `pnpm turbo run build --force` and check `Cached: 0`.
+- Rolling back has to restore Redis too: v1.25 registers its schedulers and
+  queues within seconds of the workers starting, and the old workers cannot
+  handle those jobs.
+- The database rollback was done by restoring into a new database and swapping
+  names, which keeps the migrated database for inspection instead of dropping
+  it. See Rollback.
 
 ## Upgrade steps
 
@@ -68,7 +99,9 @@ Everything before step 5 leaves production running.
      not needed for stdio.
 3. **Build the release** as in the existing deploy runbook: new worktree under
    `~/.chatbotx/releases/`, `.env` symlink, `CI=true pnpm install --frozen-lockfile`,
-   `pnpm build`, copy `.next/static` and `public` into the standalone tree,
+   `pnpm turbo run build --force` (never a cache hit: a cached builder can be
+   one built without the production `.env`), copy `.next/static` and `public`
+   into the standalone tree,
    check the artifacts. Upstream targets Node >= 24; the pinned runtime is 26.
 4. **Prepare the run scripts** (copies, switched in at step 7):
    - `run-workers.sh`: v1.25.0 adds four consumers, `heavy/worker.mjs`,
@@ -82,8 +115,11 @@ Everything before step 5 leaves production running.
      unset the routes stay `/messages` and `/sse`.
      `CHATBOTX_MCP_ALLOWED_HOSTS` is no longer read.
 5. **Stop writers and back up.** Stop builder, workers and mcp (`launchctl bootout`
-   so KeepAlive does not restart them), then run `backup-production.sh` and check
-   `SHA256SUMS`. This dump is the rollback point.
+   so KeepAlive does not restart them; wait until no release process is left),
+   then run `backup-production.sh`. Prove the backup before migrating:
+   `SHA256SUMS` verifies, `pg_restore --list` shows the tables, and a restore
+   into a throwaway database matches live row counts. This dump is the
+   rollback point.
 6. **Migrate**, from the new release's `packages/database`, with
    `DATABASE_URL` from `production.env`:
    1. `node scripts/reconcile-fork-schema.mjs` (dry run), then `--apply`
@@ -91,14 +127,18 @@ Everything before step 5 leaves production running.
    3. `node scripts/migrate-fork-story-automations.mjs` (dry run), then `--apply`
    4. `pnpm db:backfill-connections -- --dry-run`, then without the flag, then
       `-- --verify` (first three counters must be 0) (v1.12.0)
-   5. `pnpm db:migrate-shards` only if `MessageShard` has non-main shards.
+   5. `node scripts/normalize-fork-comment-replies.mjs` (dry run; it must
+      report 0 rows that cannot be converted), then `--apply`
+   6. `pnpm db:migrate-shards` only if `MessageShard` has non-main shards.
 7. **Switch and start**: atomically repoint `~/.chatbotx/current`, put the new
    run scripts in place, `launchctl bootstrap` builder (wait for
    `/api/health`), then workers, then mcp.
 8. **Verify**: `/api/health` and `/api/auth/get-session`, a `/_next/static` chunk
    returns 200, 15 worker processes on the new release, `/api/public-spec.json`
    lists `POST /v1/flows`, an existing workspace API key still authenticates,
-   comment and story automations reply on a test post.
+   every list and get endpoint the MCP tools use returns 200 across all pages
+   (fb-comments and ig-comments first), and the worker logs show a real
+   incoming comment matched and answered without error.
 
 Expected downtime is steps 5 to 7: about 10 to 15 minutes, mostly the backup and
 the builder start. The migrations took 7 s on the rehearsal database; on
@@ -120,12 +160,22 @@ columns listed in those migrations. None are reversible without the backup.
 Code-only rollback is **not** safe once step 6 ran: the old release reads
 `FBCommentAutomation`, which no longer exists. Roll back by:
 
-1. Stopping builder, workers and mcp.
-2. Restoring the step-5 `postgresql.dump` into a recreated database
-   (`pg_restore --clean --if-exists`), and `redis.rdb` if queues already hold
-   v1.25.0 jobs.
-3. `~/.chatbotx/production/rollback.sh production-2026-09-15.2` and restoring
-   the previous `run-mcp.sh`.
+1. Stopping builder, workers and mcp (`launchctl bootout`).
+2. Restoring the step-5 `postgresql.dump` into a new database (create it,
+   `CREATE EXTENSION timescaledb`, `timescaledb_pre_restore()`, `pg_restore
+   --no-owner`, `timescaledb_post_restore()`), checking its counts, then
+   swapping names: `ALTER DATABASE … ALLOW_CONNECTIONS false` on both,
+   terminate their sessions, rename the migrated one aside (keep it), rename
+   the restored one to the production name, allow connections again, and
+   restart TimescaleDB's background workers
+   (`SELECT _timescaledb_functions.start_background_workers()`).
+3. Restoring Redis whenever the v1.25 workers ran at all: stop the Redis
+   container, copy the step-5 `redis.rdb` over `/data/dump.rdb` (AOF is off),
+   start it, and check the v1.25-only queues (`heavy`, `low`, `notification`,
+   `marketingMessage`) are gone.
+4. Restoring the previous `run-workers.sh`/`run-mcp.sh`, repointing
+   `~/.chatbotx/current` to `production-2026-09-15.2`, and starting builder
+   (wait for `/api/health`), workers and mcp.
 
 Anything written between step 7 and the rollback is lost.
 
