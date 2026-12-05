@@ -39,9 +39,14 @@ export const getUserProfile = ({
   return rescue(endpoint, async () => {
     const response = await fetchUserProfile({ ctx, psid })
 
+    // Instagram's display `name` is optional (and Meta may return "" rather
+    // than omitting it), but `username` — the @handle — is always set. Fall
+    // back with `||` so a blank name also yields the handle; when neither is
+    // usable leave `firstName` undefined rather than inventing a placeholder,
+    // so the contact stays eligible for a later profile refresh.
     const result: IncomingContact = {
       sourceId: psid,
-      firstName: response.name,
+      firstName: response.name?.trim() || response.username || undefined,
       // Persisted so `@handle` mentions inside a comment can be resolved back
       // to a known contact — Instagram gives no tagged-user ids, only handles.
       sourceUsername: response.username,
