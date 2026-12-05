@@ -4196,6 +4196,56 @@ describe("processCommentAutomation multi-text public reply", () => {
   })
 })
 
+// The fork stored public-reply variants as a string array and posted ONE of
+// them per comment. `normalize-fork-comment-replies.mjs` rewrites those rows as
+// a single spintax value in upstream's single-text shape; this pins that the
+// result still posts exactly one reply carrying exactly one variant.
+describe("processCommentAutomation fork variants normalized to spintax", () => {
+  const variants = ["已傳送連結給你❣️", "官網連結傳給你囉 🌸", "已私訊給你 📩"]
+  const spintax = `{${variants.join("|")}}`
+  const normalized = {
+    type: "text",
+    value: spintax,
+    values: [{ value: spintax }],
+  }
+
+  test.each([
+    ["messenger"],
+    ["instagram"],
+  ])("%s posts one public reply holding one variant", async (integrationType) => {
+    mockContactVariableReplaceAll.mockImplementation(
+      ({ text }: { text: string }) => Promise.resolve(text),
+    )
+    const random = vi.spyOn(Math, "random")
+    const seen = new Set<string>()
+    try {
+      for (const [index] of variants.entries()) {
+        mockMessageCreate.mockClear()
+        mockChatQueueAdd.mockClear()
+        random.mockReturnValue(index / variants.length + 0.01)
+        mockFindActiveAutomations.mockResolvedValue([
+          buildAutomation({ publicReply: normalized }),
+        ])
+
+        await processCommentAutomation({
+          ...buildJobData(),
+          integrationType,
+        } as any)
+
+        expect(mockMessageCreate).toHaveBeenCalledTimes(1)
+        expect(mockChatQueueAdd).toHaveBeenCalledTimes(1)
+        const [{ text }] = mockMessageCreate.mock.calls[0]
+        expect(variants).toContain(text)
+        seen.add(text)
+      }
+    } finally {
+      random.mockRestore()
+    }
+    // Every variant is reachable, one per comment.
+    expect([...seen].sort()).toEqual([...variants].sort())
+  })
+})
+
 describe("processCommentAutomation misses", () => {
   const missesFor = (call: number) =>
     mockRecordMisses.mock.calls[call]?.[0] as
