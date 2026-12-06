@@ -102,6 +102,8 @@ const mockRecordMisses = vi.fn().mockResolvedValue(undefined)
 const mockRecordModeration = vi.fn().mockResolvedValue(true)
 const mockIsModerationPending = vi.fn().mockResolvedValue(false)
 const mockHasSentPrivateReply = vi.fn().mockResolvedValue(false)
+const mockFindReplyState = vi.fn().mockResolvedValue(null)
+const mockFindActiveAutomation = vi.fn()
 const mockRecordDeliveredPrivateReply = vi
   .fn()
   .mockResolvedValue({ id: "private-reply-message-1" })
@@ -116,6 +118,7 @@ vi.mock("@chatbotx.io/analytics", () => ({
     recordMisses: mockRecordMisses,
     recordModeration: mockRecordModeration,
     isModerationPending: mockIsModerationPending,
+    findReplyState: mockFindReplyState,
   },
 }))
 
@@ -150,6 +153,7 @@ vi.mock("@chatbotx.io/business", () => ({
     getPriorContactInboxCount: mockGetPriorContactInboxCount,
     hasRepliedOnOtherPost: mockHasRepliedOnOtherPost,
     hasSentPrivateReply: mockHasSentPrivateReply,
+    findActive: mockFindActiveAutomation,
   },
   workspaceService: {
     findById: mockWorkspaceFindById,
@@ -209,6 +213,7 @@ vi.mock("@chatbotx.io/worker-config", () => ({
     processCommentAutomation: "processCommentAutomation",
     sendFlow: "sendFlow",
     deferredCommentPrivateReply: "deferredCommentPrivateReply",
+    commentPublicReplyAfterPrivate: "commentPublicReplyAfterPrivate",
   },
   integrationQueue: { add: mockIntegrationQueueAdd },
   MISSED_COMMENT_REPLAY_PRIORITY: 10,
@@ -288,6 +293,9 @@ const { runAsMissedCommentReplay } = await import(
 )
 const { processCommentAIReply } = await import(
   "../src/integration/handlers/comment-automation/ai-reply"
+)
+const { runPublicReplyAfterPrivate } = await import(
+  "../src/integration/handlers/comment-automation/public-reply-after-private"
 )
 const { IntegrationNotFoundError } = await import(
   "../src/services/orphaned-integration-cleanup"
@@ -1874,28 +1882,56 @@ describe("processCommentAutomation flow public reply", () => {
 })
 
 describe("processCommentAutomation dedup on partial dispatch failure", () => {
-  test("writes the dedup row when the public branch dispatched but the private one threw", async () => {
+  // The failure scenario: the public reply ("check your DMs") used to go out
+  // while the DM had failed. It is now withheld, the DM failure is on the
+  // automation's row and in the workspace Error Log, and since nothing went
+  // out the contact's next comment may be answered again.
+  test("withholds the public reply when the DM finally fails, and records why", async () => {
     mockFindActiveAutomations.mockResolvedValue([
       buildAutomation({
-        publicReply: { type: "text", value: "public answer" },
+        publicReply: { type: "text", value: "快去私訊收教學！" },
         privateReply: { type: "text", value: "private answer" },
       }),
     ])
-    mockSendPrivateReply.mockRejectedValue(new Error("send failed"))
+    mockSendPrivateReply.mockRejectedValue(
+      new Error(
+        "(#1) Please reduce the amount of data you're asking for, then retry your request",
+      ),
+    )
 
     await processCommentAutomation(buildJobData() as any)
 
-    // Without the row, the contact's next comment would post the public reply
-    // a second time.
-    expect(mockInsertDedup).toHaveBeenCalledWith({
-      automationId: "automation-1",
-      contactId: "contact-1",
-      postId: POST_ID,
-      workspaceId: "workspace-1",
-    })
-    // Dedup and Replies answer different questions: dedup asks "did anything go
-    // out", Replies counts DMs only. The DM is exactly the branch that threw
-    // here, so the dedup row is written and the counter is not.
+    // No public comment reply was created or queued.
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    expect(mockChatQueueAdd).not.toHaveBeenCalledWith(
+      "sendChannelMessage",
+      expect.anything(),
+      expect.anything(),
+    )
+    // The DM's row was claimed, then settled failed with Meta's own words…
+    expect(mockSettleEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replyChannel: "private",
+        status: "failed",
+        errorDetail: expect.stringContaining("(#1)"),
+      }),
+    )
+    // …and the workspace Error Log carries it too.
+    expect(mockLogProviderError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "messenger",
+        contactId: "contact-1",
+      }),
+    )
+    // The public reply is recorded as withheld, not silently dropped.
+    expect(mockRecordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replyChannel: "public",
+        status: "failed",
+        errorDetail: expect.stringContaining("Public reply not posted"),
+      }),
+    )
+    expect(mockInsertDedup).not.toHaveBeenCalled()
     expect(mockIncrementRepliesCount).not.toHaveBeenCalled()
   })
 
@@ -1953,7 +1989,8 @@ describe("processCommentAutomation private reply budget per comment", () => {
     )
   })
 
-  test("the skipped automation's public reply still goes out", async () => {
+  // Its own DM never went out, so its "check your DMs" reply would be untrue.
+  test("the skipped automation's public reply is withheld with its DM", async () => {
     mockFindActiveAutomations.mockResolvedValue([
       buildAutomation({
         id: "automation-1",
@@ -1968,8 +2005,15 @@ describe("processCommentAutomation private reply budget per comment", () => {
 
     await processCommentAutomation(buildJobData() as any)
 
-    expect(mockMessageCreate).toHaveBeenCalledWith(
+    expect(mockMessageCreate).not.toHaveBeenCalledWith(
       expect.objectContaining({ text: "public answer" }),
+    )
+    expect(mockRecordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        automationId: "automation-2",
+        replyChannel: "public",
+        status: "failed",
+      }),
     )
   })
 
@@ -2210,11 +2254,28 @@ describe("processCommentAutomation private reply 7-day window", () => {
     expect(mockSendPrivateReply).not.toHaveBeenCalled()
   })
 
-  test("still sends the public reply for an out-of-window comment", async () => {
+  test("withholds the public reply for an out-of-window comment — no DM can go out", async () => {
     mockFindActiveAutomations.mockResolvedValue([
       buildAutomation({
         publicReply: { type: "text", value: "public answer" },
         privateReply: { type: "text", value: "too late" },
+      }),
+    ])
+
+    await processCommentAutomation(
+      buildJobData({
+        createdTime: Math.floor(Date.now() / 1000) - 8 * ONE_DAY_SECONDS,
+      }) as any,
+    )
+
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    expect(mockInsertDedup).not.toHaveBeenCalled()
+  })
+
+  test("a public-only automation still answers an out-of-window comment", async () => {
+    mockFindActiveAutomations.mockResolvedValue([
+      buildAutomation({
+        publicReply: { type: "text", value: "public answer" },
       }),
     ])
 
@@ -3137,7 +3198,11 @@ describe("processCommentAutomation analytics events", () => {
 
     await processCommentAutomation(buildJobData() as any)
 
+    // The row was written first as the DM's claim, then settled failed.
     expect(mockRecordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ replyChannel: "private", status: "sent" }),
+    )
+    expect(mockSettleEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         replyChannel: "private",
         status: "failed",
@@ -3160,13 +3225,17 @@ describe("processCommentAutomation analytics events", () => {
         privateReply: { type: "text", value: "private answer" },
       }),
     ])
-    mockSendPrivateReply.mockRejectedValue(new Error("send failed"))
-    // The failure path runs inside a catch block that still owes the dedup
-    // write — bookkeeping must not be able to reopen the duplicate-reply hole.
+    // The analytics write failing (`null`) is not a duplicate: the reply still
+    // goes out, and the bookkeeping after it still owes the dedup write.
+    mockRecordEvent.mockResolvedValueOnce(null)
     mockLogProviderError.mockRejectedValueOnce(new Error("event bus down"))
 
     await processCommentAutomation(buildJobData() as any)
 
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1)
+    expect(mockMessageCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "public answer" }),
+    )
     expect(mockInsertDedup).toHaveBeenCalledWith({
       automationId: "automation-1",
       contactId: "contact-1",
@@ -3389,7 +3458,7 @@ describe("processCommentAutomation blocked private reply", () => {
     expect(mockIsBotMessageQuotaReached).toHaveBeenCalledOnce()
   })
 
-  test("the blocked automation's public reply still goes out", async () => {
+  test("the blocked automation's public reply is withheld, with the DM's reason", async () => {
     mockFindActiveAutomations.mockResolvedValue([
       buildAutomation({
         publicReply: { type: "text", value: "public answer" },
@@ -3406,10 +3475,11 @@ describe("processCommentAutomation blocked private reply", () => {
     expect(mockRecordEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         replyChannel: "public",
-        status: "sent",
-        replyText: "public answer",
+        status: "failed",
+        errorDetail: expect.stringContaining("7-day"),
       }),
     )
+    expect(mockMessageCreate).not.toHaveBeenCalled()
   })
 })
 
@@ -3490,7 +3560,7 @@ describe("processCommentAutomation flow reply click attribution", () => {
 // by the CALLER, afterwards, so that UPDATE matched nothing and Delivered (and
 // therefore Seen) stayed at zero for the most common configuration there is.
 describe("processCommentAutomation private text reply delivery", () => {
-  test("records the row already delivered instead of settling it afterwards", async () => {
+  test("claims the row BEFORE sending, then settles delivery once Meta accepted the DM", async () => {
     mockFindActiveAutomations.mockResolvedValue([
       buildAutomation({
         privateReply: { type: "text", value: "private answer" },
@@ -3504,11 +3574,21 @@ describe("processCommentAutomation private text reply delivery", () => {
       expect.objectContaining({
         replyChannel: "private",
         replyType: "text",
-        deliveredAt: expect.any(Date),
+        deliveredAt: null,
       }),
     )
-    // Nothing left to settle: an UPDATE here would be the bug this replaces.
-    expect(mockMarkDelivered).not.toHaveBeenCalled()
+    expect(mockMarkDelivered).toHaveBeenCalledWith(
+      expect.objectContaining({
+        automationId: "automation-1",
+        commentId: COMMENT_ID,
+        replyChannel: "private",
+      }),
+    )
+    const claimOrder = mockRecordEvent.mock.invocationCallOrder[0]
+    const sendOrder = mockSendPrivateReply.mock.invocationCallOrder[0]
+    const deliveredOrder = mockMarkDelivered.mock.invocationCallOrder[0]
+    expect(claimOrder).toBeLessThan(sendOrder)
+    expect(sendOrder).toBeLessThan(deliveredOrder)
   })
 
   test("a flow reply is not born delivered — its delivery is still settled by the send", async () => {
@@ -3595,12 +3675,8 @@ describe("processCommentAutomation private text reply in the inbox", () => {
     expect(mockEmitBotMessageSentEvents).not.toHaveBeenCalled()
     // The DM was sent, so Last Delivered is still recorded.
     expect(mockRecordDeliveredWhenNoReceipts).toHaveBeenCalledTimes(1)
-    expect(mockRecordEvent).toHaveBeenCalledWith(
-      expect.objectContaining({
-        replyChannel: "private",
-        replyType: "text",
-        deliveredAt: expect.any(Date),
-      }),
+    expect(mockMarkDelivered).toHaveBeenCalledWith(
+      expect.objectContaining({ replyChannel: "private" }),
     )
     expect(mockInsertDedup).toHaveBeenCalled()
   })
@@ -4972,5 +5048,276 @@ describe("processCommentAutomation post hashtags", () => {
     await processCommentAutomation(buildJobData() as any)
 
     expect(mockLoadPostCaption).not.toHaveBeenCalled()
+  })
+})
+
+// One comment gets at most one DM and one public reply per automation, and the
+// public reply ("check your DMs") only goes out once Meta accepted the DM. The
+// analytics row of each branch is its durable claim: `recordEvent` answering
+// `false` means an earlier run — a redelivered webhook, a retried or restarted
+// job, a missed-comment replay — already owns that reply.
+describe("processCommentAutomation durable claims and the DM-gated public reply", () => {
+  const bothText = () =>
+    buildAutomation({
+      publicReply: { type: "text", value: "快去私訊收教學！" },
+      privateReply: { type: "text", value: "private answer" },
+    })
+
+  const claimsByChannel = (claims: { public: boolean; private: boolean }) =>
+    mockRecordEvent.mockImplementation(
+      async (input: { replyChannel: "public" | "private"; status: string }) =>
+        input.status === "sent" ? claims[input.replyChannel] : true,
+    )
+
+  beforeEach(() => {
+    mockRecordEvent.mockReset()
+    mockRecordEvent.mockResolvedValue(true)
+    mockFindReplyState.mockReset()
+    mockFindReplyState.mockResolvedValue(null)
+  })
+
+  test("posts the public reply only after Meta accepted the DM", async () => {
+    mockFindActiveAutomations.mockResolvedValue([bothText()])
+
+    await processCommentAutomation(buildJobData() as any)
+
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1)
+    expect(mockMessageCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "快去私訊收教學！" }),
+    )
+    expect(mockSendPrivateReply.mock.invocationCallOrder[0]).toBeLessThan(
+      mockMessageCreate.mock.invocationCallOrder[0],
+    )
+    expect(mockIncrementRepliesCount).toHaveBeenCalledTimes(1)
+  })
+
+  test("a duplicate webhook delivery sends nothing a second time", async () => {
+    mockFindActiveAutomations.mockResolvedValue([bothText()])
+    // The first delivery already claimed both replies.
+    claimsByChannel({ private: false, public: false })
+
+    await processCommentAutomation(buildJobData() as any)
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled()
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    expect(mockIncrementRepliesCount).not.toHaveBeenCalled()
+    // The DM went out on the first run, so the reply-once slot stays taken.
+    expect(mockDeleteDedup).not.toHaveBeenCalled()
+    expect(mockInsertDedup).toHaveBeenCalled()
+  })
+
+  test("a restart after the DM went out posts the public reply exactly once", async () => {
+    mockFindActiveAutomations.mockResolvedValue([bothText()])
+    // The first run claimed and sent the DM, then died before the public reply.
+    claimsByChannel({ private: false, public: true })
+
+    await processCommentAutomation(buildJobData() as any)
+
+    // The DM is not resent; the public reply waits for the DM's row.
+    expect(mockSendPrivateReply).not.toHaveBeenCalled()
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    expect(mockIntegrationQueueAdd).toHaveBeenCalledWith(
+      "commentPublicReplyAfterPrivate",
+      expect.objectContaining({
+        data: expect.objectContaining({
+          automationId: "automation-1",
+          commentId: COMMENT_ID,
+          attempt: 0,
+        }),
+      }),
+      expect.objectContaining({
+        jobId: `comment-public-after-private-automation-1-${COMMENT_ID}-0`,
+        attempts: 1,
+      }),
+    )
+  })
+
+  test("a flow DM holds the public reply until the flow's first message is accepted", async () => {
+    mockFindActiveAutomations.mockResolvedValue([
+      buildAutomation({
+        publicReply: { type: "text", value: "快去私訊收教學！" },
+        privateReply: { type: "flow", value: "flow-1" },
+        replyAfter: { type: "seconds", value: 10 },
+      }),
+    ])
+
+    await processCommentAutomation(buildJobData() as any)
+
+    expect(mockIntegrationQueueAdd).toHaveBeenCalledWith(
+      "sendFlow",
+      expect.anything(),
+      expect.anything(),
+    )
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    const gate = mockIntegrationQueueAdd.mock.calls.find(
+      ([name]) => name === "commentPublicReplyAfterPrivate",
+    )
+    expect(gate).toBeDefined()
+    // First look a few seconds after the automation's own `replyAfter`.
+    expect(gate?.[2].delay).toBeGreaterThan(10_000)
+  })
+
+  test("a missed-comment replay of a comment the webhook already answered sends nothing", async () => {
+    mockFindActiveAutomations.mockResolvedValue([bothText()])
+    // The replay's own lookup missed it (e.g. the row landed after the scan),
+    // but the claims still hold.
+    mockHasSentPrivateReply.mockResolvedValueOnce(false)
+    claimsByChannel({ private: false, public: false })
+
+    await runAsMissedCommentReplay(() =>
+      processCommentAutomation({
+        ...(buildJobData() as any),
+        onlyAutomationId: "automation-1",
+      }),
+    )
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled()
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+  })
+
+  test("threads: a public reply never waits — there is no DM to wait for", async () => {
+    mockFindContactInboxBy.mockResolvedValue({
+      id: "contact-inbox-1",
+      contactId: "contact-1",
+      channel: "threads",
+    })
+    mockFindActiveAutomations.mockResolvedValue([bothText()])
+
+    await processCommentAutomation(
+      buildJobData({ integrationType: "threads" }) as any,
+    )
+
+    expect(mockMessageCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "快去私訊收教學！" }),
+    )
+  })
+})
+
+describe("runPublicReplyAfterPrivate", () => {
+  const jobData = (attempt = 0) => ({
+    integrationType: "messenger",
+    integrationIdentifier: PAGE_ID,
+    workspaceId: "workspace-1",
+    automationId: "automation-1",
+    channelType: "messenger" as const,
+    commentId: COMMENT_ID,
+    postId: POST_ID,
+    conversationId: "conversation-1",
+    contactInboxId: "contact-inbox-1",
+    message: "聖誕樹",
+    occurredAtIso: new Date().toISOString(),
+    parentMessageId: "message-1",
+    parentMessageCreatedAtIso: new Date().toISOString(),
+    attempt,
+  })
+
+  beforeEach(() => {
+    mockRecordEvent.mockReset()
+    mockRecordEvent.mockResolvedValue(true)
+    mockFindReplyState.mockReset()
+    mockFindActiveAutomation.mockResolvedValue(
+      buildAutomation({
+        publicReply: { type: "text", value: "快去私訊收教學！" },
+        privateReply: { type: "flow", value: "flow-1" },
+      }),
+    )
+  })
+
+  test("posts the public reply once the DM is delivered", async () => {
+    mockFindReplyState.mockResolvedValue({
+      status: "sent",
+      deliveredAt: new Date(),
+      failedAt: null,
+      errorDetail: null,
+    })
+
+    await runPublicReplyAfterPrivate(jobData())
+
+    expect(mockMessageCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "快去私訊收教學！", type: "comment" }),
+    )
+    expect(mockChatQueueAdd).toHaveBeenCalledTimes(1)
+  })
+
+  test("a re-run after the public reply was claimed posts nothing", async () => {
+    mockFindReplyState.mockResolvedValue({
+      status: "sent",
+      deliveredAt: new Date(),
+      failedAt: null,
+      errorDetail: null,
+    })
+    mockRecordEvent.mockResolvedValue(false)
+
+    await runPublicReplyAfterPrivate(jobData())
+
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    expect(mockChatQueueAdd).not.toHaveBeenCalled()
+  })
+
+  test("withholds the public reply when the DM failed", async () => {
+    mockFindReplyState.mockResolvedValue({
+      status: "failed",
+      deliveredAt: null,
+      failedAt: new Date(),
+      errorDetail: "(#10) This message is sent outside of allowed window",
+    })
+
+    await runPublicReplyAfterPrivate(jobData())
+
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    expect(mockRecordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replyChannel: "public",
+        status: "failed",
+        errorDetail: expect.stringContaining("(#10)"),
+      }),
+    )
+    expect(mockIntegrationQueueAdd).not.toHaveBeenCalled()
+  })
+
+  test("re-checks later while the DM is still unsettled", async () => {
+    mockFindReplyState.mockResolvedValue({
+      status: "sent",
+      deliveredAt: null,
+      failedAt: null,
+      errorDetail: null,
+    })
+
+    await runPublicReplyAfterPrivate(jobData(0))
+
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    expect(mockIntegrationQueueAdd).toHaveBeenCalledWith(
+      "commentPublicReplyAfterPrivate",
+      expect.objectContaining({
+        data: expect.objectContaining({ attempt: 1 }),
+      }),
+      expect.objectContaining({
+        jobId: `comment-public-after-private-automation-1-${COMMENT_ID}-1`,
+      }),
+    )
+  })
+
+  test("gives up after the last re-check: withholds and marks the DM unconfirmed", async () => {
+    mockFindReplyState.mockResolvedValue({
+      status: "sent",
+      deliveredAt: null,
+      failedAt: null,
+      errorDetail: null,
+    })
+
+    await runPublicReplyAfterPrivate(jobData(5))
+
+    expect(mockMessageCreate).not.toHaveBeenCalled()
+    expect(mockIntegrationQueueAdd).not.toHaveBeenCalled()
+    expect(mockSettleEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ replyChannel: "private", status: "failed" }),
+    )
+    expect(mockRecordEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replyChannel: "public",
+        status: "failed",
+        errorDetail: expect.stringContaining("not confirmed"),
+      }),
+    )
   })
 })

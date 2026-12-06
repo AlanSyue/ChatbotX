@@ -303,7 +303,9 @@ export async function runDeferredCommentPrivateReply(
     return
   }
 
-  await recordAndDispatchReply({
+  // For a `text` DM this is also where it is sent: after the row that claims
+  // it, so a re-run of this job can never send it twice.
+  const result = await recordAndDispatchReply({
     workspaceId,
     automationId,
     contactInbox,
@@ -313,7 +315,13 @@ export async function runDeferredCommentPrivateReply(
     occurredAt,
     replyChannel: "private",
     outcome,
+    channelType,
   })
+  if (result.status !== "dispatched") {
+    // `failed`: settled on the row and in the Error Log by the call above.
+    // `duplicate`: an earlier run of this job already sent it.
+    return
+  }
 
   // The dedup row was written when this reply was deferred.
   if (outcome.recordInInbox) {

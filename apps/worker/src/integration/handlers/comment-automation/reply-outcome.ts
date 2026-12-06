@@ -19,13 +19,19 @@ export type CommentReplyOutcome = {
   replyType: CommentReplyType
   replyText: string | null
   /**
-   * Set only when the send already completed synchronously (a `text` reply,
-   * which goes straight out through the Send API). The analytics row is then
-   * written already delivered instead of being settled by a follow-up
-   * `markDelivered` — that UPDATE ran before the row existed and matched
-   * nothing, which is why Delivered and Seen stayed at zero.
+   * Set only when the send already completed before the analytics row is
+   * written; the row is then born delivered. The comment-automation reply
+   * paths no longer do this — they write the row first, as the reply's claim,
+   * and the inline send then settles it with `markDelivered` (see
+   * `sendsInline`).
    */
   deliveredAt?: Date
+  /**
+   * `dispatch` IS the channel send (a `text` DM through the comment_id-anchored
+   * Send API), not an enqueue. A throw from it is the channel refusing the DM,
+   * so it is also written to the workspace Error Log.
+   */
+  sendsInline?: boolean
   /**
    * Enqueues the async work this reply stands for, for the branches that have
    * any (`flow`, `AIAgent`).
@@ -39,7 +45,7 @@ export type CommentReplyOutcome = {
   dispatch?: () => Promise<void>
   /**
    * Writes an already-delivered inline DM (`text`) into the inbox. Never
-   * throws.
+   * throws. Only run after `dispatch` succeeded.
    *
    * Run by the caller only after the dedup row is written: it costs several DB
    * round-trips, and awaiting it before `insertDedup` widens the window in

@@ -58,6 +58,7 @@ export const IntegrationJobAction = {
   incomingComment: "incomingComment",
   tiktokHighIntentComment: "tiktokHighIntentComment",
   deferredCommentPrivateReply: "deferredCommentPrivateReply",
+  commentPublicReplyAfterPrivate: "commentPublicReplyAfterPrivate",
   updateIncomingComment: "updateIncomingComment",
   deleteIncomingComment: "deleteIncomingComment",
   deleteIncomingMessage: "deleteIncomingMessage",
@@ -1262,6 +1263,37 @@ export type IntegrationJobDeferredCommentPrivateReply = {
   }
 }
 
+/**
+ * A public comment reply held back until the same automation's private reply
+ * (a `flow` or `AIAgent` DM, which settles asynchronously) has been accepted by
+ * the channel. The public reply typically says "check your DMs", so it must not
+ * go out for a DM that never arrived. The handler reads the private reply's
+ * analytics row on a bounded schedule: delivered → posts the public reply;
+ * failed or never confirmed → withholds it and records why.
+ */
+export type IntegrationJobCommentPublicReplyAfterPrivate = {
+  type: typeof IntegrationJobAction.commentPublicReplyAfterPrivate
+  data: {
+    integrationType: string
+    integrationIdentifier: string
+    workspaceId: string
+    automationId: string
+    channelType: "messenger" | "instagram" | "instagramFacebook"
+    commentId: string
+    postId: string
+    /** The comment-anchored conversation the public reply is posted on. */
+    conversationId: string
+    contactInboxId: string
+    message?: string
+    /** ISO-8601; the `occurredAt` every analytics row for this comment shares. */
+    occurredAtIso: string
+    parentMessageId?: string | null
+    parentMessageCreatedAtIso?: string | null
+    /** Index into the handler's re-check schedule; 0 on the first enqueue. */
+    attempt: number
+  }
+}
+
 export type IntegrationJobCommentAIReply = {
   type: typeof IntegrationJobAction.commentAIReply
   data: {
@@ -1715,6 +1747,7 @@ export type IntegrationJobData =
   | IntegrationJobProcessCommentAutomation
   | IntegrationJobTiktokHighIntentComment
   | IntegrationJobDeferredCommentPrivateReply
+  | IntegrationJobCommentPublicReplyAfterPrivate
   | IntegrationJobCommentAIReply
   | IntegrationJobProcessLeadgen
   | IntegrationJobProcessMarketingMessageWebhook

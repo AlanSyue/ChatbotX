@@ -671,6 +671,54 @@ caption (Facebook `message`, Instagram `caption`, Threads `text`, TikTok `captio
   empties `post.value` (`useClearPostValueOnHashtagsSwitch`); changing the account keeps
   hashtags (they belong to no account).
 
+## Delivery guarantees (Meta channels)
+
+Three rules hold for Messenger, Instagram and Instagram-via-Facebook. They
+exist because a comment automation's public reply usually says "check your
+DMs", and on 2026-12-06 a Facebook comment got exactly that reply while its DM
+had failed with Meta's transient `(#1) Please reduce the amount of data…`.
+
+**1. The DM goes first; the public reply waits for it.** When an automation
+has both a private and a public reply (`publicReplyWaitsForPrivate`,
+`public-reply-after-private.ts`), `processCommentAutomation` runs the private
+branch first and decides the public one from its result (`decidePublicReply`):
+
+| Private reply | Public reply |
+|---|---|
+| `text`, Meta accepted it | posted now |
+| `flow` / `AIAgent` (settles later), or claimed by an earlier run | held by the `commentPublicReplyAfterPrivate` job, which reads the DM's `CommentAutomationEvent` row: `deliveredAt` → post; `failed` → withhold; unsettled → re-check (5 s … 5 min, ~9 min in all), then withhold and mark the DM row `failed` "not confirmed" (a later delivery clears it) |
+| failed, blocked (7-day window, quota, the comment's DM already used by another automation) or declined | withheld |
+
+A withheld public reply is recorded as a `failed` public event whose
+`errorDetail` starts with "Public reply not posted: this automation's private
+reply was not delivered", so the automation's Error Logs panel explains it; the
+DM failure itself is on the private row and, when Meta refused it, in the
+workspace Error Log. No fallback public text is posted. When nothing went out
+the reply-once slot is released. Public-only automations, Threads and TikTok
+are unchanged.
+
+**2. Transient DM failures are retried.** Every comment_id-anchored private
+reply (`sendPrivateReplyMessage` in the three Meta integrations — the `text`
+DM and a flow's first message alike) goes through
+`sendCommentPrivateReplyWithRetry` (`@chatbotx.io/sdk`): up to three retries
+after 1 s, 3 s and 9 s, only for `isTransientMetaPrivateReplyError` (Meta codes
+1 and 2, the rate-limit codes, timeouts and dropped connections). Retrying is
+safe only because Meta accepts one private reply per comment: an attempt whose
+answer was lost cannot become a second DM, the repeat is refused instead.
+
+**3. One comment, at most one DM and one public reply per automation.** The
+analytics row is written *before* the send and is the durable claim:
+`CommentAutomationEvent_dedup_idx` is unique on `(automationId, commentId,
+replyChannel)`, and `recordEvent` returns `false` when the row already exists
+(`recordAndDispatchReply` → `duplicate`, nothing sent). This covers webhook
+redelivery (also after the 24 h `comment-auto-*` job id is gone), BullMQ
+retries, a worker killed mid-run, and missed-comment replays. A `text` DM's row
+is born undelivered and settled by `markDelivered` once Meta accepts it. If the
+analytics write itself fails (`null`), the reply still goes out as before. A
+worker killed between claim and send leaves a claimed-but-unsent DM: it is not
+retried (that could double-send), the public reply is withheld after the
+re-check window, and the DM row says "not confirmed".
+
 ## Process missed comments
 
 A comment written before its automation existed (or whose webhook was lost) is never
@@ -704,6 +752,10 @@ Flow: `processMissedCommentsAction` (`features/shared/comment-automation/actions
    `CommentAutomationMiss` row for the comment id
    (`findProcessedCommentIds`, served by both tables' dedup indexes). It is decided per
    comment, not per contact; `replyOncePerUserPerPost` still guards a repeat commenter.
+   With `dryRun: true` (public API / CLI `--dryRun`) the run stops here and
+   returns `pending` and up to 100 `pendingCommentIds` without sending
+   anything — a detection pass an agent can schedule to notice dropped
+   webhooks before deciding to replay.
 6. The rest are enqueued oldest first on the **`low` queue** as
    `LowJobAction.replayMissedComment` jobs carrying `replay: { automationId }` (job id
    `missed-comment-{automationId}-{commentId}`, one attempt — a failed replay has no

@@ -66,12 +66,20 @@ import {
 } from "./private-reply-quota"
 import { executePublicReply } from "./public-reply"
 import {
+  decidePublicReply,
+  enqueuePublicReplyAfterPrivate,
+  type PublicReplyAfterPrivateChannelType,
+  publicReplyWaitsForPrivate,
+} from "./public-reply-after-private"
+import {
   logAutomationSkipped,
   logUnsupportedCapability,
+  type ReplyDispatchResult,
   recordAndDispatchReply,
   recordBlockedPrivateReply,
   recordConfiguredBranchFailures,
   recordReplyFailure,
+  recordWithheldPublicReply,
 } from "./record"
 import { withReplayPriority } from "./replay-priority"
 import type { CommentReplyOutcome } from "./reply-outcome"
@@ -655,67 +663,49 @@ export async function processCommentAutomation(
         workspaceId,
       }
 
-      let publicOutcome: CommentReplyOutcome | null = null
+      // Built once for the public branch — here, or in the job that holds it
+      // back until the DM is accepted (`enqueuePublicReplyAfterPrivate`).
+      const publicReplyContext = {
+        auth,
+        automationId: automation.id,
+        integrationType,
+        integrationIdentifier,
+        commentId,
+        channelType,
+        conversationId,
+        contactInboxId,
+        delay,
+        workspaceId,
+        contactInbox,
+        message,
+        parentMessageId,
+        parentMessageCreatedAt,
+        dedup,
+      }
+      const replyEventContext = {
+        workspaceId,
+        automationId: automation.id,
+        contactInbox,
+        commentId,
+        postId,
+        message,
+        occurredAt,
+      }
+
+      // What this run did with each branch. `dispatched` means this run
+      // claimed the reply and handed it on; a `duplicate` was already claimed
+      // by an earlier run (see `recordAndDispatchReply`).
+      let publicResult: ReplyDispatchResult | null = null
+      let privateResult: ReplyDispatchResult | null = null
       let privateOutcome: CommentReplyOutcome | null = null
       // A DM handed to the deferred job rather than sent here. Counts as
       // dispatched for the dedup row below — the comment's single private reply
       // is already spoken for — but not for the replies counter, which only
       // moves once something actually went out.
       let privateDeferred = false
-
-      try {
-        publicOutcome = await executePublicReply(automation.publicReply, {
-          auth,
-          automationId: automation.id,
-          integrationType,
-          integrationIdentifier,
-          commentId,
-          channelType,
-          conversationId,
-          contactInboxId,
-          delay,
-          workspaceId,
-          contactInbox,
-          message,
-          parentMessageId,
-          parentMessageCreatedAt,
-          dedup,
-        })
-      } catch (err) {
-        logger.error(
-          { err, automationId: automation.id, commentId },
-          "Failed to send public reply",
-        )
-        await recordReplyFailure({
-          workspaceId,
-          automationId: automation.id,
-          contactInbox,
-          commentId,
-          postId,
-          message,
-          occurredAt,
-          channelType,
-          replyChannel: "public",
-          replyType: automation.publicReply.type,
-          error: err,
-        })
-      }
-
-      // Outside the try on purpose: recording is bookkeeping, and a throw here
-      // must not be caught as a dispatch failure and logged a second time.
-      if (publicOutcome) {
-        await recordAndDispatchReply({
-          workspaceId,
-          automationId: automation.id,
-          contactInbox,
-          commentId,
-          postId,
-          message,
-          occurredAt,
-          replyChannel: "public",
-          outcome: publicOutcome,
-        })
-      }
+      // Why a configured DM did not go out on this run, for the public reply
+      // it holds back.
+      let privateNotDeliveredReason: string | null = null
 
       // A private reply the channel cannot carry can never be delivered — same
       // class as the like/hide capability checks above: logged, not recorded as
@@ -737,6 +727,18 @@ export async function processCommentAutomation(
           (automation.privateReply.type === "flow" &&
             privateReplyRequiresHighIntent(channelType)))
 
+      // On Meta channels the public reply waits for the DM. An automation that
+      // sends both typically answers publicly "check your DMs", so the public
+      // reply only goes out once Meta has accepted this automation's private
+      // reply — never for a DM that failed, was blocked, or is still unknown.
+      const publicWaitsForPrivate = publicReplyWaitsForPrivate({
+        channelType,
+        publicReply: automation.publicReply,
+        privateReply: automation.privateReply,
+        privateReplyUnsupported,
+      })
+
+      // The private branch runs FIRST, so the public one can depend on it.
       if (privateReplyUnsupported) {
         logUnsupportedCapability({
           automationId: automation.id,
@@ -810,17 +812,12 @@ export async function processCommentAutomation(
             reason: privateReplyBlockedReason.logReason,
           })
           await recordBlockedPrivateReply({
-            workspaceId,
-            automationId: automation.id,
-            contactInbox,
-            commentId,
-            postId,
-            message,
-            occurredAt,
+            ...replyEventContext,
             replyChannel: "private",
             replyType: automation.privateReply.type,
             errorDetail: privateReplyBlockedReason.errorDetail,
           })
+          privateNotDeliveredReason = privateReplyBlockedReason.logReason
         } else {
           try {
             privateOutcome = await executePrivateReply(
@@ -843,45 +840,131 @@ export async function processCommentAutomation(
                 dedup,
               },
             )
-            privateReplyClaimed ||= privateOutcome !== null
           } catch (err) {
             logger.error(
               { err, automationId: automation.id, commentId },
               "Failed to send private reply",
             )
             await recordReplyFailure({
-              workspaceId,
-              automationId: automation.id,
-              contactInbox,
-              commentId,
-              postId,
-              message,
-              occurredAt,
+              ...replyEventContext,
               channelType,
               replyChannel: "private",
               replyType: automation.privateReply.type,
               error: err,
             })
+            privateNotDeliveredReason =
+              err instanceof Error ? err.message : String(err)
+          }
+
+          // Outside the try on purpose: recording is bookkeeping, and a throw
+          // here must not be caught as a dispatch failure and logged a second
+          // time. For a `text` DM this is also where it is SENT — after the
+          // row that claims it is written (see `recordAndDispatchReply`).
+          if (privateOutcome) {
+            privateResult = await recordAndDispatchReply({
+              ...replyEventContext,
+              replyChannel: "private",
+              outcome: privateOutcome,
+              channelType,
+            })
+            if (privateResult.status === "failed") {
+              privateNotDeliveredReason =
+                privateResult.error instanceof Error
+                  ? privateResult.error.message
+                  : String(privateResult.error)
+            } else {
+              // Sent now, or by the earlier run that claimed it: either way
+              // the comment's single DM is spoken for.
+              privateReplyClaimed = true
+            }
+          } else if (!privateNotDeliveredReason) {
+            privateNotDeliveredReason = "the private reply was not sent"
           }
         }
       }
 
-      if (privateOutcome) {
-        await recordAndDispatchReply({
+      const publicDecision = decidePublicReply({
+        publicReply: automation.publicReply,
+        publicWaitsForPrivate,
+        privateResult,
+        privateOutcome,
+        privateNotDeliveredReason,
+      })
+
+      if (publicDecision.action === "sendNow") {
+        let publicOutcome: CommentReplyOutcome | null = null
+        try {
+          publicOutcome = await executePublicReply(
+            automation.publicReply,
+            publicReplyContext,
+          )
+        } catch (err) {
+          logger.error(
+            { err, automationId: automation.id, commentId },
+            "Failed to send public reply",
+          )
+          await recordReplyFailure({
+            ...replyEventContext,
+            channelType,
+            replyChannel: "public",
+            replyType: automation.publicReply.type,
+            error: err,
+          })
+        }
+
+        // Outside the try on purpose: recording is bookkeeping, and a throw here
+        // must not be caught as a dispatch failure and logged a second time.
+        if (publicOutcome) {
+          publicResult = await recordAndDispatchReply({
+            ...replyEventContext,
+            replyChannel: "public",
+            outcome: publicOutcome,
+          })
+        }
+      } else if (publicDecision.action === "afterPrivate") {
+        // The DM settles asynchronously (a flow's first message, an AI reply)
+        // or was claimed by an earlier run whose outcome only the row knows.
+        // The job reads the private reply's row and posts this public reply
+        // only once it says delivered.
+        await enqueuePublicReplyAfterPrivate({
+          integrationType,
+          integrationIdentifier,
           workspaceId,
           automationId: automation.id,
-          contactInbox,
+          channelType: channelType as PublicReplyAfterPrivateChannelType,
           commentId,
           postId,
+          conversationId,
+          contactInboxId,
           message,
-          occurredAt,
-          replyChannel: "private",
-          outcome: privateOutcome,
+          occurredAtIso: occurredAt.toISOString(),
+          parentMessageId,
+          parentMessageCreatedAtIso: parentMessageCreatedAt?.toISOString(),
+          attempt: 0,
+          firstDelayMs: delay,
+        })
+      } else if (publicDecision.action === "withhold") {
+        logAutomationSkipped({
+          automationId: automation.id,
+          commentId,
+          postId,
+          workspaceId,
+          reason: `public reply withheld: ${publicDecision.reason}`,
+        })
+        await recordWithheldPublicReply({
+          ...replyEventContext,
+          replyType: automation.publicReply.type,
+          reason: publicDecision.reason,
         })
       }
 
+      const privateDispatched =
+        privateResult !== null && privateResult.status !== "failed"
+      const publicDispatched =
+        publicResult !== null && publicResult.status !== "failed"
+
       // Dedup/count fire once dispatch is *enqueued*, not once an async reply
-      // (flow, AIAgent) actually succeeds. Three rules, all deliberate:
+      // (flow, AIAgent) actually succeeds. The rules, all deliberate:
       //
       // 1. One branch failing must NOT hold back the row when the other one
       //    dispatched — skipping it there let the contact's next comment post
@@ -898,8 +981,12 @@ export async function processCommentAutomation(
       // 4. A deferred DM counts as dispatched: the comment's single private
       //    reply is already claimed, and without the row the contact's next
       //    comment would match again and queue a second deferral.
+      // 5. A public reply held for its DM rides on the DM: when the DM went
+      //    out the row is written for it; when nothing went out at all — the
+      //    DM failed and the public reply was withheld — the slot is handed
+      //    back so the contact's next comment can be answered.
       anythingDispatched =
-        publicOutcome !== null || privateOutcome !== null || privateDeferred
+        publicDispatched || privateDispatched || privateDeferred
       const anythingConfigured =
         willSendReply(automation.publicReply) ||
         willSendReply(automation.privateReply)
@@ -914,7 +1001,10 @@ export async function processCommentAutomation(
         await commentAutomationService.deleteDedup(dedup)
       }
 
-      if (privateOutcome?.recordInInbox) {
+      if (
+        privateResult?.status === "dispatched" &&
+        privateOutcome?.recordInInbox
+      ) {
         try {
           await privateOutcome.recordInInbox()
         } catch (err) {
@@ -935,14 +1025,15 @@ export async function processCommentAutomation(
       //
       // TikTok has a DM, so it counts DMs — but only ones that actually went
       // out. A deferred branch deliberately does NOT count here; the deferred
-      // job increments this itself if and when it sends.
+      // job increments this itself if and when it sends. A duplicate counts
+      // nothing: the run that claimed it already did.
       // Mirrors `countsTowardStats` in the analytics service — the two decide
       // the same question for the same row and must agree.
       // `anythingDispatched` above stays as it is: dedup guards against sending
       // twice and has nothing to do with stats.
       const replyCounts = supportsPrivateReply(channelType)
-        ? privateOutcome !== null
-        : publicOutcome !== null
+        ? privateResult?.status === "dispatched"
+        : publicResult?.status === "dispatched"
       if (replyCounts) {
         await commentAutomationService.incrementRepliesCount(automation.id)
       }

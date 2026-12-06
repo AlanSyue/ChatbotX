@@ -1,3 +1,4 @@
+import { commentAutomationAnalyticsService } from "@chatbotx.io/analytics"
 import {
   conversationService,
   recordDeliveredPrivateReply,
@@ -468,18 +469,25 @@ export async function executePrivateReply(
       )
     }
 
-    const sendResult = await sendText(ctx.auth, ctx.commentId, text)
-    // Delivered from birth rather than settled by a follow-up `markDelivered`:
-    // no webhook settles this send (it goes straight out through the
-    // comment_id-anchored Send API, and its echo is skipped as our own), and
-    // the caller has not written the analytics row yet — so an UPDATE here
-    // would match nothing at all. See `deliveredAt` on `CommentReplyOutcome`.
+    // Sent by the caller, AFTER it has written the analytics row: that row is
+    // the reply's durable claim, so a redelivered webhook or a restarted job
+    // finds it and never sends this DM twice. Delivery is then settled on the
+    // row with `markDelivered` once Meta has accepted the DM.
+    let sendResult: unknown
     return {
       replyType: "text",
       replyText: text,
-      deliveredAt: new Date(),
-      // Run by the caller once the dedup row exists — see `recordInInbox` on
-      // `CommentReplyOutcome`.
+      sendsInline: true,
+      dispatch: async () => {
+        sendResult = await sendText(ctx.auth, ctx.commentId, text)
+        await commentAutomationAnalyticsService.markDelivered({
+          automationId: ctx.automationId,
+          commentId: ctx.commentId,
+          replyChannel: "private",
+        })
+      },
+      // Run by the caller once the dedup row exists and only after `dispatch`
+      // succeeded — see `recordInInbox` on `CommentReplyOutcome`.
       recordInInbox: () =>
         recordInlinePrivateReply({
           channelType: ctx.channelType,

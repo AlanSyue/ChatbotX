@@ -212,7 +212,28 @@ describe("recordEvent", () => {
         status: "sent",
         occurredAt: new Date(),
       }),
-    ).resolves.toBeUndefined()
+    ).resolves.toBeNull()
+  })
+
+  test("reports whether this call claimed the reply: true when written, false on a conflict", async () => {
+    const event = {
+      workspaceId: "workspace-1",
+      automationId: "automation-1",
+      postId: "post-1",
+      commentId: "comment-1",
+      replyChannel: "private" as const,
+      replyType: "text" as const,
+      status: "sent" as const,
+      occurredAt: new Date(),
+    }
+    commentAutomationStatsRepository.insertEvents.mockResolvedValueOnce([
+      { automationId: "automation-1", status: "sent", deliveredAt: null },
+    ])
+    await expect(service.recordEvent(event)).resolves.toBe(true)
+
+    // `onConflictDoNothing` returns no row: an earlier run owns this reply.
+    commentAutomationStatsRepository.insertEvents.mockResolvedValueOnce([])
+    await expect(service.recordEvent(event)).resolves.toBe(false)
   })
 
   test("truncates an oversized error detail", async () => {
@@ -937,9 +958,10 @@ describe("never-throws contract", () => {
       new Error("connection lost"),
     )
 
+    // The row did land, so the reply's claim still reads as won.
     await expect(
       service.recordEvent({ ...EVENT, status: "sent" }),
-    ).resolves.toBeUndefined()
+    ).resolves.toBe(true)
   })
 })
 

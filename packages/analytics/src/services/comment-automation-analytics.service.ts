@@ -298,8 +298,22 @@ export class CommentAutomationAnalyticsService {
   /**
    * Never throws: a failed analytics write must not take down the reply the
    * customer is waiting on. The caller runs inside the comment-automation loop.
+   *
+   * The row doubles as the reply's durable claim: `(automationId, commentId,
+   * replyChannel)` is unique, so the answer says whether THIS call wrote it.
+   * - `true`: written now — the caller owns the reply and may send it.
+   * - `false`: a row already exists — an earlier run (a redelivered webhook, a
+   *   retried or restarted job, a missed-comment replay) already sent or
+   *   attempted this reply, so sending again would be a duplicate.
+   * - `null`: the write itself failed. Not a duplicate signal: the caller keeps
+   *   the old behaviour and sends, because analytics must not cost the reply.
    */
-  async recordEvent(input: RecordCommentAutomationEventInput): Promise<void> {
+  async recordEvent(
+    input: RecordCommentAutomationEventInput,
+  ): Promise<boolean | null> {
+    // Set once the insert answered, so a later counter failure still reports
+    // the claim truthfully instead of "unknown".
+    let claimed: boolean | null = null
     try {
       const row: CommentAutomationEventInsert = {
         id: createId(),
@@ -332,6 +346,7 @@ export class CommentAutomationAnalyticsService {
       const inserted = await commentAutomationStatsRepository.insertEvents([
         row,
       ])
+      claimed = inserted.length > 0
       // The exact tuple a later click has to match: `markClickedForAutomationContacts`
       // looks for (automationId, contactInboxId) with `replyChannel = 'private'`
       // and `clickedAt IS NULL`. A NULL contactInboxId or a `public` channel
@@ -357,7 +372,7 @@ export class CommentAutomationAnalyticsService {
           replyChannel: input.replyChannel,
         }))
       ) {
-        return
+        return claimed
       }
       // `sentCount` counts attempts, so every row that actually landed moves
       // it — including one born `failed`, exactly as broadcast's
@@ -378,6 +393,7 @@ export class CommentAutomationAnalyticsService {
         deltas,
       )
       await commentAutomationStatsRepository.incrementCounters(deltas)
+      return claimed
     } catch (err) {
       logger.warn(
         {
@@ -388,7 +404,27 @@ export class CommentAutomationAnalyticsService {
         },
         "[analytics:commentAutomation] failed to record event",
       )
+      return claimed
     }
+  }
+
+  /**
+   * Where one reply stands: `null` when no row was ever written for it.
+   * Read by the job that holds a public reply back until the same
+   * automation's private reply has been accepted by the channel. Throws —
+   * the caller is a job that re-checks later, never the reply path itself.
+   */
+  findReplyState(input: {
+    automationId: string
+    commentId: string
+    replyChannel: CommentAutomationReplyChannel
+  }): Promise<{
+    status: string
+    deliveredAt: Date | null
+    failedAt: Date | null
+    errorDetail: string | null
+  } | null> {
+    return commentAutomationStatsRepository.findEventState(input)
   }
 
   /**
