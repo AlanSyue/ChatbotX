@@ -1,5 +1,26 @@
 import { HttpResponse, http, server } from "@chatbotx.io/vitest-config/msw"
-import { describe, expect, test } from "vitest"
+import { describe, expect, test, vi } from "vitest"
+
+// The real retry helper, minus the real waiting: the backoff itself is covered
+// in the SDK's own tests, here only which answers get another attempt.
+const sleeps = vi.hoisted(() => [] as number[])
+vi.mock("@chatbotx.io/sdk", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@chatbotx.io/sdk")>()
+  return {
+    ...actual,
+    sendCommentPrivateReplyWithRetry: (
+      props: Parameters<typeof actual.sendCommentPrivateReplyWithRetry>[0],
+    ) =>
+      actual.sendCommentPrivateReplyWithRetry({
+        ...props,
+        sleep: (ms: number) => {
+          sleeps.push(ms)
+          return Promise.resolve()
+        },
+      }),
+  }
+})
+
 import { sendPrivateReply, sendPrivateReplyMessage } from "../src/apis/comment"
 import { DEFAULT_API_VERSION } from "../src/constants"
 import {
@@ -76,5 +97,60 @@ describe("sendPrivateReplyMessage", () => {
     await sendPrivateReplyMessage(auth, COMMENT_ID, { text: "hi" })
 
     expect(captured.body()).not.toHaveProperty("persona_id")
+  })
+})
+
+describe("sendPrivateReplyMessage retries", () => {
+  const respondInOrder = (responses: (() => Response)[]) => {
+    let calls = 0
+    server.use(
+      http.post(`${BASE}/${DEFAULT_API_VERSION}/${PAGE_ID}/messages`, () => {
+        const respond = responses[Math.min(calls, responses.length - 1)]
+        calls += 1
+        return respond()
+      }),
+    )
+    return { calls: () => calls }
+  }
+  const metaError =
+    (code: number, status = 500) =>
+    () =>
+      HttpResponse.json(
+        {
+          error: { message: `(#${code}) error`, code, type: "OAuthException" },
+        },
+        { status },
+      )
+  const ok = () =>
+    HttpResponse.json({ recipient_id: "psid-1", message_id: "m_1" })
+
+  test("a transient Meta error (#1) is retried and the DM then goes out once", async () => {
+    sleeps.length = 0
+    const server = respondInOrder([metaError(1), ok])
+
+    await expect(sendPrivateReply(auth, COMMENT_ID, "hello")).resolves.toEqual({
+      recipient_id: "psid-1",
+      message_id: "m_1",
+    })
+    expect(server.calls()).toBe(2)
+    expect(sleeps).toEqual([1000])
+  })
+
+  test("a DM still failing after every backoff throws Meta's error", async () => {
+    sleeps.length = 0
+    const server = respondInOrder([metaError(2)])
+
+    await expect(sendPrivateReply(auth, COMMENT_ID, "hello")).rejects.toThrow()
+    expect(server.calls()).toBe(4)
+    expect(sleeps).toEqual([1000, 3000, 9000])
+  })
+
+  test("a permanent refusal (#551 user unavailable) is not retried", async () => {
+    sleeps.length = 0
+    const server = respondInOrder([metaError(551, 400)])
+
+    await expect(sendPrivateReply(auth, COMMENT_ID, "hello")).rejects.toThrow()
+    expect(server.calls()).toBe(1)
+    expect(sleeps).toEqual([])
   })
 })

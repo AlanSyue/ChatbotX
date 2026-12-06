@@ -45,6 +45,9 @@ export type ProcessMissedCommentsFailureReason =
   | "integrationNotFound"
   | "fetchFailed"
 
+/** How many unanswered comment ids a detection run lists, at most. */
+export const MISSED_COMMENTS_LISTED_IDS_MAX = 100
+
 export type ProcessMissedCommentsResult =
   | {
       status: "done"
@@ -52,6 +55,11 @@ export type ProcessMissedCommentsResult =
       skipped: number
       queued: number
       failed: number
+      /** Comments this automation has not handled yet (queued unless `dryRun`). */
+      pending: number
+      /** The oldest of those, at most `MISSED_COMMENTS_LISTED_IDS_MAX`. */
+      pendingCommentIds: string[]
+      dryRun: boolean
     }
   | { status: "failed"; reason: ProcessMissedCommentsFailureReason }
 
@@ -63,11 +71,21 @@ export type ProcessMissedCommentsResult =
  * miss row for it; everything else is enqueued on the `low` queue, oldest
  * first, and ingested there through the live webhook path (`receiveComment`).
  * Sends and replies are real — the caller confirms that before calling.
+ *
+ * With `dryRun` it only detects: the same scan and the same "already handled"
+ * test, returning how many comments were missed (a dropped or never-delivered
+ * webhook) and which, without answering any. Nothing is sent, so an agent can
+ * run it on a schedule to notice gaps and decide whether to replay them.
+ * Replaying is double-send safe either way: every reply is claimed on its
+ * analytics row before it goes out, so a comment the webhook answered while
+ * the replay was queued is not answered twice.
  */
 export async function processMissedComments(props: {
   workspaceId: string
   id: string
+  dryRun?: boolean
 }): Promise<ProcessMissedCommentsResult> {
+  const dryRun = props.dryRun ?? false
   const target =
     await commentAutomationService.resolveMissedCommentsTarget(props)
   if (!target.eligible) {
@@ -118,6 +136,34 @@ export async function processMissedComments(props: {
           left.commentData.createdTime - right.commentData.createdTime,
       )
 
+    const pendingCommentIds = pending
+      .slice(0, MISSED_COMMENTS_LISTED_IDS_MAX)
+      .map((comment) => comment.commentData.commentId)
+
+    if (dryRun) {
+      if (pending.length > 0) {
+        logger.warn(
+          {
+            automationId: automation.id,
+            postId,
+            pending: pending.length,
+            oldestPendingCommentId: pendingCommentIds[0],
+          },
+          "Missed comments detected: comments on the automation's post were never handled",
+        )
+      }
+      return {
+        status: "done",
+        scanned: comments.length,
+        skipped: comments.length - pending.length,
+        queued: 0,
+        failed: 0,
+        pending: pending.length,
+        pendingCommentIds,
+        dryRun,
+      }
+    }
+
     let failed = 0
     if (pending.length > 0) {
       // Counted before enqueueing: the first replay can run at once, and its
@@ -146,6 +192,9 @@ export async function processMissedComments(props: {
       skipped: comments.length - pending.length,
       queued: pending.length - failed,
       failed,
+      pending: pending.length,
+      pendingCommentIds,
+      dryRun,
     }
   } finally {
     await commentAutomationService.releaseMissedCommentsRun(automation.id)

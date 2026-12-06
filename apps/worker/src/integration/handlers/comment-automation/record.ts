@@ -59,12 +59,14 @@ export type ReplyEventContext = {
  * `sent` here means *dispatched*, not delivered, and for a public reply that is
  * provisional: the Graph API call happens later in the chat worker, which flips
  * this row to `failed` through the anchor `postPublicCommentReply` stamped on
- * the message (`settleCommentAutomationFailure`). A private text reply is sent
- * inline, so its failure is caught below instead.
+ * the message (`settleCommentAutomationFailure`).
+ *
+ * The row is also the reply's durable claim — see `recordEvent`: `false` means
+ * an earlier run already owns this reply.
  */
 function recordReplyEvent(
   props: ReplyEventContext & { outcome: CommentReplyOutcome },
-): Promise<void> {
+): Promise<boolean | null> {
   return commentAutomationAnalyticsService.recordEvent({
     workspaceId: props.workspaceId,
     automationId: props.automationId,
@@ -78,41 +80,73 @@ function recordReplyEvent(
     replyText: props.outcome.replyText,
     status: "sent",
     occurredAt: props.occurredAt,
-    // Non-null only for a send that already completed (a `text` reply). Born
-    // delivered, because the `markDelivered` that used to do this ran before
-    // this very row existed and matched nothing.
+    // Non-null only for a send that completed before the row was written.
+    // The comment-automation paths now write the row first (the claim) and
+    // settle delivery after the send, so this is normally null.
     deliveredAt: props.outcome.deliveredAt ?? null,
   })
 }
 
 /**
- * Writes the reply's analytics row, THEN enqueues whatever async work it stands
- * for.
+ * What became of one reply branch:
+ * - `dispatched`: this run claimed the reply and handed it on (or, for an
+ *   inline DM, Meta accepted it).
+ * - `duplicate`: an earlier run already claimed this reply — a redelivered
+ *   webhook, a retried or restarted job, a missed-comment replay. Nothing was
+ *   sent, on purpose.
+ * - `failed`: the dispatch threw; the row is settled `failed`.
+ */
+export type ReplyDispatchResult =
+  | { status: "dispatched" }
+  | { status: "duplicate" }
+  | { status: "failed"; error: unknown }
+
+/**
+ * Writes the reply's analytics row, THEN runs whatever work it stands for.
  *
- * The order is the point. The queued job settles delivery on this very row, and
- * an automation with no `replyAfter` gives it a delay of 0 — so enqueuing first
- * let the worker pick the job up and settle a row that had not been inserted
- * yet, losing `deliveredAt` and, with it, `seenAt`. See `dispatch` on
- * `CommentReplyOutcome`.
+ * The order is the point, twice over:
+ * - The row is the durable claim. `(automationId, commentId, replyChannel)` is
+ *   unique, so when the insert finds a row already there an earlier run owns
+ *   this reply and nothing is sent — one comment gets at most one DM and one
+ *   public reply per automation, across webhook redelivery, job retries,
+ *   worker restarts and missed-comment replays. (A failed analytics write is
+ *   not a duplicate: the reply still goes out, as it always did.)
+ * - The queued job settles delivery on this very row, and an automation with
+ *   no `replyAfter` gives it a delay of 0 — so enqueuing first let the worker
+ *   pick the job up and settle a row that had not been inserted yet.
  *
  * A dispatch that throws flips the row it just wrote to `failed` rather than
- * recording a fresh failure: the insert is keyed on `(automationId, commentId,
- * replyChannel)`, so a second row would be dropped as a conflict and the
- * failure would go unrecorded. The caller still treats the branch as
- * dispatched, which keeps the dedup row — one missed reply beats replying to
- * the contact's next comment twice.
+ * recording a fresh failure: a second row would be dropped as a conflict. When
+ * the dispatch was the channel send itself (`outcome.sendsInline`, a `text`
+ * DM) the channel's error also goes to the workspace Error Log, because the
+ * third party really did refuse it.
  */
 export async function recordAndDispatchReply(
-  props: ReplyEventContext & { outcome: CommentReplyOutcome },
-): Promise<void> {
-  await recordReplyEvent(props)
+  props: ReplyEventContext & {
+    outcome: CommentReplyOutcome
+    channelType?: CommentAutomationChannelType
+  },
+): Promise<ReplyDispatchResult> {
+  const claimed = await recordReplyEvent(props)
+  if (claimed === false) {
+    logger.info(
+      {
+        automationId: props.automationId,
+        commentId: props.commentId,
+        replyChannel: props.replyChannel,
+      },
+      "Comment automation reply already claimed by an earlier run, not sending it again",
+    )
+    return { status: "duplicate" }
+  }
 
   if (!props.outcome.dispatch) {
-    return
+    return { status: "dispatched" }
   }
 
   try {
     await props.outcome.dispatch()
+    return { status: "dispatched" }
   } catch (err) {
     logger.error(
       {
@@ -121,7 +155,9 @@ export async function recordAndDispatchReply(
         commentId: props.commentId,
         replyChannel: props.replyChannel,
       },
-      "Failed to enqueue comment automation reply",
+      props.outcome.sendsInline
+        ? "Failed to send comment automation reply"
+        : "Failed to enqueue comment automation reply",
     )
     await commentAutomationAnalyticsService.settleEvent({
       automationId: props.automationId,
@@ -130,6 +166,66 @@ export async function recordAndDispatchReply(
       status: "failed",
       errorDetail: err instanceof Error ? err.message : String(err),
     })
+    if (props.outcome.sendsInline && props.channelType) {
+      await logProviderError({
+        provider: ERROR_LOG_PROVIDER_BY_CHANNEL[props.channelType],
+        workspaceId: props.workspaceId,
+        contactId: props.contactInbox.contactId,
+        error: err,
+      }).catch((logErr: unknown) =>
+        logger.error(
+          { err: logErr, automationId: props.automationId },
+          "Failed to write the private reply failure to the error log",
+        ),
+      )
+    }
+    return { status: "failed", error: err }
+  }
+}
+
+/**
+ * Why a public reply was held back, written onto the automation's own
+ * analytics row so its Error Logs panel says what happened to the comment.
+ */
+export const PUBLIC_REPLY_WITHHELD_PREFIX =
+  "Public reply not posted: this automation's private reply was not delivered"
+
+/**
+ * A public reply withheld because its private reply never reached the
+ * customer. The public reply of a comment automation usually tells the
+ * customer to check their DMs, so posting it for a DM that never arrived would
+ * be untrue. Recorded `failed` (public rows never move the counters).
+ *
+ * Swallows its own failures: it runs on paths that still have to settle the
+ * dedup row.
+ */
+export async function recordWithheldPublicReply(
+  props: Omit<ReplyEventContext, "replyChannel"> & {
+    replyType: CommentReplyType
+    reason: string
+  },
+): Promise<void> {
+  try {
+    await commentAutomationAnalyticsService.recordEvent({
+      workspaceId: props.workspaceId,
+      automationId: props.automationId,
+      contactId: props.contactInbox.contactId,
+      contactInboxId: props.contactInbox.id,
+      postId: props.postId,
+      commentId: props.commentId,
+      commentText: props.message ?? null,
+      replyChannel: "public",
+      replyType: props.replyType,
+      replyText: null,
+      status: "failed",
+      errorDetail: `${PUBLIC_REPLY_WITHHELD_PREFIX} (${props.reason})`,
+      occurredAt: props.occurredAt,
+    })
+  } catch (err) {
+    logger.error(
+      { err, automationId: props.automationId, commentId: props.commentId },
+      "Failed to record a withheld comment automation public reply",
+    )
   }
 }
 

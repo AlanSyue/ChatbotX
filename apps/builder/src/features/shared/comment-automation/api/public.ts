@@ -40,8 +40,21 @@ const processMissedCommentsResponse = z.discriminatedUnion("status", [
     skipped: z
       .number()
       .describe("Comments this automation had already handled."),
-    queued: z.number().describe("Comments queued to be answered now."),
+    queued: z
+      .number()
+      .describe("Comments queued to be answered now (0 on a `dryRun`)."),
     failed: z.number().describe("Comments that could not be queued."),
+    pending: z
+      .number()
+      .describe(
+        "Comments on the post this automation has not handled yet — missed or dropped webhooks. Queued unless `dryRun`.",
+      ),
+    pendingCommentIds: z
+      .array(z.string())
+      .describe("The oldest of the `pending` comment ids, at most 100."),
+    dryRun: z
+      .boolean()
+      .describe("Whether this was a detection run that sent nothing."),
   }),
   z.object({
     status: z.literal("failed"),
@@ -86,10 +99,20 @@ export const commentAutomationsPublicRouter = {
       method: "POST",
       path: "/v1/comment-automations/{id}/missed-comment-runs",
       summary: "Process missed comments",
-      description: `Re-reads the last ${MISSED_COMMENTS_SCAN_DAYS} days of comments on the automation's single post and answers every one it has not handled yet. Replies and DMs are really sent, spaced out over time. Poll \`commentAutomations.getMissedCommentRun\` until the run finishes.`,
+      description: `Re-reads the last ${MISSED_COMMENTS_SCAN_DAYS} days of comments on the automation's single post and answers every one it has not handled yet. Replies and DMs are really sent, spaced out over time. Poll \`commentAutomations.getMissedCommentRun\` until the run finishes. Pass \`dryRun: true\` to only detect: the response counts the unhandled comments (\`pending\`, \`pendingCommentIds\`) and nothing is sent — safe to run on a schedule to notice dropped webhooks. A comment is never answered twice: each reply is claimed before it is sent, so one already answered by its webhook is skipped.`,
       tags: ["Comment Automations"],
     })
-    .input(z.object({ id: automationIdSchema }))
+    .input(
+      z.object({
+        id: automationIdSchema,
+        dryRun: z
+          .boolean()
+          .optional()
+          .describe(
+            "Only detect missed comments and report them; send nothing. Defaults to false.",
+          ),
+      }),
+    )
     .output(processMissedCommentsResponse)
     .errors(possibleErrorsOnMutatingResource)
     .handler(
@@ -97,6 +120,7 @@ export const commentAutomationsPublicRouter = {
         await processMissedComments({
           workspaceId: context.workspace.id,
           id: input.id,
+          dryRun: input.dryRun,
         }),
     ),
 
