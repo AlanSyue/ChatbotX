@@ -186,8 +186,8 @@ export async function executePublicReply(
       )
     }
 
-    const sent: string[] = []
-    for (const [index, rawText] of texts.entries()) {
+    const resolved: string[] = []
+    for (const rawText of texts) {
       // Spun before the variable pass, and outside the `variables` guard, so a
       // reply still varies when contact data failed to load above.
       const spunText = applySpintax(rawText)
@@ -205,32 +205,41 @@ export async function executePublicReply(
           )
         }
       }
-
-      await postPublicCommentReply({
-        text,
-        automationId: ctx.automationId,
-        commentId: ctx.commentId,
-        conversationId: ctx.conversationId,
-        contactInboxId: ctx.contactInboxId,
-        workspaceId: ctx.workspaceId,
-        contactInbox: ctx.contactInbox,
-        parentMessageId: ctx.parentMessageId,
-        parentMessageCreatedAt: ctx.parentMessageCreatedAt,
-        // Staggered, because nothing downstream preserves order: the chat
-        // queue runs `concurrency: 5` with no limiter, so N jobs sharing one
-        // delay are picked up in parallel and the replies land under the
-        // comment in whatever order Facebook happens to accept them. The
-        // spacing doubles as breathing room for Meta's spam heuristics.
-        delay: ctx.delay + index * PUBLIC_REPLY_SPACING_MS,
-      })
-      sent.push(text)
+      resolved.push(text)
     }
 
     // One outcome for the set: N texts are many messages but ONE reply, the
     // same rule a `flow` reply already follows. The joined text is what the
     // analytics "Bot replies" table groups on, so it has to be everything the
     // customer saw.
-    return { replyType: "text", replyText: sent.join("\n") }
+    return {
+      replyType: "text",
+      replyText: resolved.join("\n"),
+      // Posted by the caller only after it has written the analytics row that
+      // claims this reply, so a redelivered webhook or a restarted job never
+      // posts it twice — see `recordAndDispatchReply`.
+      dispatch: async () => {
+        for (const [index, text] of resolved.entries()) {
+          await postPublicCommentReply({
+            text,
+            automationId: ctx.automationId,
+            commentId: ctx.commentId,
+            conversationId: ctx.conversationId,
+            contactInboxId: ctx.contactInboxId,
+            workspaceId: ctx.workspaceId,
+            contactInbox: ctx.contactInbox,
+            parentMessageId: ctx.parentMessageId,
+            parentMessageCreatedAt: ctx.parentMessageCreatedAt,
+            // Staggered, because nothing downstream preserves order: the chat
+            // queue runs `concurrency: 5` with no limiter, so N jobs sharing
+            // one delay are picked up in parallel and the replies land under
+            // the comment in whatever order Facebook happens to accept them.
+            // The spacing doubles as breathing room for Meta's spam heuristics.
+            delay: ctx.delay + index * PUBLIC_REPLY_SPACING_MS,
+          })
+        }
+      },
+    }
   }
 
   if (publicReply.type === "flow" && publicReply.value) {

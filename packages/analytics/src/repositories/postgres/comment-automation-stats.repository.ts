@@ -112,6 +112,40 @@ export class CommentAutomationStatsRepository extends BaseRepository {
   }
 
   /**
+   * The state of one reply's row, or `null` when none exists. Served by
+   * `CommentAutomationEvent_dedup_idx`.
+   */
+  async findEventState(input: {
+    automationId: string
+    commentId: string
+    replyChannel: string
+  }): Promise<{
+    status: string
+    deliveredAt: Date | null
+    failedAt: Date | null
+    errorDetail: string | null
+  } | null> {
+    const event = commentAutomationEventModel
+    const [row] = await db
+      .select({
+        status: event.status,
+        deliveredAt: event.deliveredAt,
+        failedAt: event.failedAt,
+        errorDetail: event.errorDetail,
+      })
+      .from(event)
+      .where(
+        and(
+          eq(event.automationId, input.automationId),
+          eq(event.commentId, input.commentId),
+          sql`${event.replyChannel} = ${input.replyChannel}::"commentAutomationReplyChannel"`,
+        ),
+      )
+      .limit(1)
+    return row ?? null
+  }
+
+  /**
    * Fills in the text an async reply only produced later. `AIAgent` dispatch
    * writes its row with a null `replyText` up front (so a job that never runs
    * still shows as attempted); the AI job then lands the generated text — or

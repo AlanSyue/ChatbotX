@@ -44,6 +44,7 @@ import { coexistWhatsappBuffer } from "./handlers/coexist/whatsapp-buffer"
 import { coexistWhatsappFlush } from "./handlers/coexist/whatsapp-flush"
 import { processCommentAutomation } from "./handlers/comment-automation"
 import { runDeferredCommentPrivateReply } from "./handlers/comment-automation/deferred-private-reply"
+import { runPublicReplyAfterPrivate } from "./handlers/comment-automation/public-reply-after-private"
 import { runAsMissedCommentReplay } from "./handlers/comment-automation/replay-priority"
 import { confirmOrderPayment } from "./handlers/confirm-order-payment"
 import { updateContactAvatar } from "./handlers/contact/update-avatar"
@@ -493,6 +494,10 @@ function startIntegrationWorker() {
             }
             case IntegrationJobAction.deferredCommentPrivateReply: {
               await runDeferredCommentPrivateReply(job.data.data)
+              return
+            }
+            case IntegrationJobAction.commentPublicReplyAfterPrivate: {
+              await runPublicReplyAfterPrivate(job.data.data)
               return
             }
             case IntegrationJobAction.commentAIReply: {

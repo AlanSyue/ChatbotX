@@ -1,12 +1,15 @@
-import type {
-  ChannelPostLiveState,
-  Context,
-  IncomingAttachment,
+import {
+  type ChannelPostLiveState,
+  type Context,
+  type IncomingAttachment,
+  isTransientMetaPrivateReplyError,
+  sendCommentPrivateReplyWithRetry,
 } from "@chatbotx.io/sdk"
 import { formatMetaMessageText } from "@chatbotx.io/utils/meta-text-formatting"
 import { usagePauseMs } from "@chatbotx.io/utils/meta-usage"
 import { DEFAULT_API_VERSION } from "../constants"
 import { rescue } from "../exception"
+import { mapToChannelError } from "../lib/error-mapper"
 import { facebookGraphClient } from "../lib/http-client"
 import { logger } from "../lib/logger"
 import {
@@ -139,23 +142,38 @@ export const sendPrivateReplyMessage = (
   const pageId = auth.metadata.pageId
   const endpoint = `${version}/${pageId}/messages`
 
-  return rescue(endpoint, () =>
-    facebookGraphClient.post<FacebookSendMessageResponse>(endpoint, {
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${auth.tokens.accessToken}`,
-      },
-      json: {
-        recipient: { comment_id: commentId },
-        message: {
-          ...formatMetaMessageText(message),
-          metadata: MESSENGER_MESSAGE_METADATA,
-        },
-        persona_id: personaId,
-      },
-      retry: 0,
-    }),
-  )
+  return sendCommentPrivateReplyWithRetry({
+    // Safe to retry: Meta accepts one private reply per comment, so a lost
+    // answer cannot turn into a second DM. See the helper.
+    send: () =>
+      rescue(endpoint, () =>
+        facebookGraphClient.post<FacebookSendMessageResponse>(endpoint, {
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${auth.tokens.accessToken}`,
+          },
+          json: {
+            recipient: { comment_id: commentId },
+            message: {
+              ...formatMetaMessageText(message),
+              metadata: MESSENGER_MESSAGE_METADATA,
+            },
+            persona_id: personaId,
+          },
+          retry: 0,
+        }),
+      ),
+    isRetryable: (error) =>
+      isTransientMetaPrivateReplyError({
+        error,
+        mapped: mapToChannelError(error),
+      }),
+    onRetry: ({ attempt, delayMs, error }) =>
+      logger.warn(
+        { err: error, commentId, attempt, delayMs },
+        "Private reply failed with a transient error, retrying",
+      ),
+  })
 }
 
 export const sendPrivateReply = (

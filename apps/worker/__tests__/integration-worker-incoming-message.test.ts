@@ -215,6 +215,10 @@ vi.mock(
   "../src/integration/handlers/comment-automation/deferred-private-reply",
   () => ({ runDeferredCommentPrivateReply: vi.fn() }),
 )
+vi.mock(
+  "../src/integration/handlers/comment-automation/public-reply-after-private",
+  () => ({ runPublicReplyAfterPrivate: vi.fn() }),
+)
 vi.mock("../src/integration/handlers/tiktok-high-intent-comment", () => ({
   receiveTiktokHighIntentComment: vi.fn(),
 }))

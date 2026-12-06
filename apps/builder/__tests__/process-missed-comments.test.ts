@@ -105,6 +105,31 @@ function enqueuedJobs() {
 }
 
 describe("processMissedComments", () => {
+  test("dryRun detects the unhandled comments and sends nothing", async () => {
+    mockScanPostComments.mockResolvedValue([
+      scanned("c-new", 300),
+      scanned("c-done", 200),
+      scanned("c-old", 100),
+    ])
+    mockFindProcessed.mockResolvedValue(new Set(["c-done"]))
+
+    await expect(
+      processMissedComments({ ...PROPS, dryRun: true }),
+    ).resolves.toEqual({
+      status: "done",
+      scanned: 3,
+      skipped: 1,
+      queued: 0,
+      failed: 0,
+      pending: 2,
+      pendingCommentIds: ["c-old", "c-new"],
+      dryRun: true,
+    })
+    expect(mockQueueAddBulk).not.toHaveBeenCalled()
+    expect(mockStartReplay).not.toHaveBeenCalled()
+    expect(mockReleaseRun).toHaveBeenCalledWith("automation-1")
+  })
+
   test("passes an ineligible automation's reason through without locking", async () => {
     mockResolveTarget.mockResolvedValue({
       eligible: false,
@@ -144,6 +169,9 @@ describe("processMissedComments", () => {
       skipped: 1,
       queued: 2,
       failed: 0,
+      pending: 2,
+      pendingCommentIds: ["c-old", "c-new"],
+      dryRun: false,
     })
 
     expect(mockScanPostComments).toHaveBeenCalledWith(
@@ -203,12 +231,13 @@ describe("processMissedComments", () => {
     )
     mockQueueAddBulk.mockRejectedValueOnce(new Error("redis down"))
 
-    await expect(processMissedComments(PROPS)).resolves.toEqual({
+    await expect(processMissedComments(PROPS)).resolves.toMatchObject({
       status: "done",
       scanned: 1001,
       skipped: 0,
       queued: 501,
       failed: 500,
+      pending: 1001,
     })
     expect(mockQueueAddBulk.mock.calls.map((call) => call[0].length)).toEqual([
       500, 500, 1,
