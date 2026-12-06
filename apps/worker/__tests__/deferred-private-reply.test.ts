@@ -41,10 +41,12 @@ vi.mock("@chatbotx.io/business", () => ({
   recordDeliveredPrivateReply: vi.fn(),
 }))
 
+const mockSettleEvent = vi.hoisted(() => vi.fn())
 vi.mock("@chatbotx.io/analytics", () => ({
   commentAutomationAnalyticsService: {
     recordEvent: mockRecordEvent,
-    settleEvent: vi.fn(),
+    settleEvent: mockSettleEvent,
+    markDelivered: vi.fn(),
   },
 }))
 
@@ -366,7 +368,8 @@ describe("runDeferredCommentPrivateReply", () => {
 
     await runDeferredCommentPrivateReply(buildData())
 
-    expect(mockRecordEvent).toHaveBeenCalledWith(
+    // The row was claimed before the send, so the rejection settles it.
+    expect(mockSettleEvent).toHaveBeenCalledWith(
       expect.objectContaining({
         status: "failed",
         errorDetail:

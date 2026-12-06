@@ -167,17 +167,19 @@ export async function recordAndDispatchReply(
       errorDetail: err instanceof Error ? err.message : String(err),
     })
     if (props.outcome.sendsInline && props.channelType) {
-      await logProviderError({
-        provider: ERROR_LOG_PROVIDER_BY_CHANNEL[props.channelType],
-        workspaceId: props.workspaceId,
-        contactId: props.contactInbox.contactId,
-        error: err,
-      }).catch((logErr: unknown) =>
+      try {
+        await logProviderError({
+          provider: ERROR_LOG_PROVIDER_BY_CHANNEL[props.channelType],
+          workspaceId: props.workspaceId,
+          contactId: props.contactInbox.contactId,
+          error: err,
+        })
+      } catch (logErr) {
         logger.error(
           { err: logErr, automationId: props.automationId },
           "Failed to write the private reply failure to the error log",
-        ),
-      )
+        )
+      }
     }
     return { status: "failed", error: err }
   }
